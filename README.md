@@ -121,17 +121,21 @@ should be a hard failure when they happen (e.g., a corrupted write).
 
 ## When buggify is active
 
-Buggify only fires when **both** are true:
+Buggify fires only when **both** are true:
 
-1. The `FERRO_BUGGIFY` env var is set, **or** `ferro_buggify::enable()` was called
-2. The buggify call is reached at runtime
+1. The crate calling `buggify!()` is compiled with `cfg(test)` or
+   `cfg(debug_assertions)` set. In a `cargo build --release` artifact the
+   macro expands to the literal `false` and the fault branch is dead code —
+   the optimizer strips it entirely. There is no way for a production binary
+   to inject a fault unless you explicitly turn debug assertions back on with
+   `RUSTFLAGS="-C debug-assertions=on"`.
+2. Buggify is enabled at runtime, via the `FERRO_BUGGIFY` env var or a call
+   to `ferro_buggify::enable()`.
 
-There is no `cfg`-gating: the same binary works in test and production. If
-you forget to set `FERRO_BUGGIFY`, your production code path runs unchanged.
-This is intentional — it lets you ship a single artifact and toggle fault
-injection without rebuilding. If you want to *guarantee* buggify is compiled
-out of release builds, wrap calls in `#[cfg(debug_assertions)]` or your own
-`cfg` flag.
+This matches FoundationDB's discipline: `BUGGIFY` only ever fires under
+simulation, never in `fdbserver`. The compile-time gate is the load-bearing
+safety property — the runtime flag just decides whether to actually exercise
+faults during testing.
 
 ## API
 

@@ -37,14 +37,15 @@
 //!
 //! # Enabling
 //!
-//! Buggify only fires when explicitly enabled, via either:
+//! Buggify fires only when **both** of these are true:
 //!
-//! - The `FERRO_BUGGIFY` environment variable (set to any value), or
-//! - A call to [`enable()`].
-//!
-//! There is no compile-time `cfg` gate: the same binary works in test and
-//! production. If you want to *guarantee* buggify is compiled out of release
-//! builds, wrap calls in `#[cfg(debug_assertions)]` or your own feature flag.
+//! 1. The invoking crate is being compiled with `cfg(test)` or
+//!    `cfg(debug_assertions)` set. In a `cargo build --release` artifact the
+//!    macro expands to the literal `false` and the fault-injection branch is
+//!    dead code. This matches `FoundationDB`'s posture: `BUGGIFY` only ever
+//!    fires under simulation, never in a production binary.
+//! 2. Buggify is enabled at runtime, via either the `FERRO_BUGGIFY`
+//!    environment variable (set to any value) or a call to [`enable()`].
 //!
 //! # Seed control
 //!
@@ -199,7 +200,18 @@ pub fn evaluate(file: &'static str, line: u32, activation_prob: f64, firing_prob
 /// Probabilistic fault injection macro.
 ///
 /// Returns `true` approximately 6.25% of the time when buggify is enabled
-/// (25% activation * 25% firing). Returns `false` always when disabled.
+/// (25% activation × 25% firing). Returns `false` always when disabled.
+///
+/// # Compile-time gating
+///
+/// In release builds (where neither `cfg(test)` nor `cfg(debug_assertions)`
+/// is set in the *invoking* crate), this macro expands to the literal `false`
+/// and the entire fault-injection branch becomes dead code. There is no way
+/// for buggify to fire in a `cargo build --release` artifact unless you
+/// explicitly enable debug assertions via `RUSTFLAGS="-C debug-assertions=on"`.
+///
+/// This matches `FoundationDB`'s posture: `BUGGIFY` only ever fires under
+/// simulation, never in a production binary.
 ///
 /// ```rust
 /// use ferro_buggify::buggify;
@@ -215,13 +227,37 @@ pub fn evaluate(file: &'static str, line: u32, activation_prob: f64, firing_prob
 /// ```
 #[macro_export]
 macro_rules! buggify {
-    () => {
-        $crate::evaluate(file!(), line!(), 0.25, 0.25)
-    };
-    (activation = $a:expr, firing = $f:expr) => {
-        $crate::evaluate(file!(), line!(), $a, $f)
-    };
+    () => {{
+        #[cfg(any(test, debug_assertions))]
+        {
+            $crate::evaluate(file!(), line!(), 0.25, 0.25)
+        }
+        #[cfg(not(any(test, debug_assertions)))]
+        {
+            false
+        }
+    }};
+    (activation = $a:expr, firing = $f:expr) => {{
+        #[cfg(any(test, debug_assertions))]
+        {
+            $crate::evaluate(file!(), line!(), $a, $f)
+        }
+        #[cfg(not(any(test, debug_assertions)))]
+        {
+            false
+        }
+    }};
 }
+
+// Compile-time self-check: when ferro-buggify itself is built without
+// `cfg(test)` and without `cfg(debug_assertions)` (e.g. `cargo build --release`),
+// the macro must expand to a const-evaluable `false`. If a future change ever
+// breaks that, this assertion will fail to compile.
+#[cfg(not(any(test, debug_assertions)))]
+const _RELEASE_BUGGIFY_IS_FALSE: () = assert!(
+    !buggify!(),
+    "buggify! must compile to `false` in release builds"
+);
 
 // ---------------------------------------------------------------------------
 // Tests
