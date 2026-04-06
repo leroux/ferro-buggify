@@ -1,0 +1,33 @@
+[package]
+name = "ferro-buggify"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "FoundationDB-inspired probabilistic fault injection for tests"
+repository = "https://github.com/leroux/ferro-buggify"
+homepage = "https://github.com/leroux/ferro-buggify"
+documentation = "https://docs.rs/ferro-buggify"
+readme = "README.md"
+keywords = ["testing", "fault-injection", "buggify", "swarm-testing", "fuzzing"]
+categories = ["development-tools::testing"]
+authors = ["leroux"]
+
+[dependencies]
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+
+# Critical lints not covered by pedantic
+unwrap_used = "deny"
+await_holding_lock = "deny"
+large_futures = "deny"
+dbg_macro = "deny"
+todo = "warn"
+
+# Noisy style lints that don't catch bugs
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+missing_docs_in_private_items = "allow"
+must_use_candidate = "allow"
