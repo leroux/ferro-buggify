@@ -92,17 +92,21 @@ fn retry_logic_survives_buggified_reads() {
 
 ## Reproducing failures
 
-When a buggified test fails in CI, you want to be able to reproduce it
-locally. Set `FERRO_BUGGIFY_SEED` to lock the activation pattern:
+When a buggified test fails in CI, you want to reproduce it locally. Set
+`FERRO_BUGGIFY_SEED` to lock both stages of the random decisions:
 
 ```bash
 FERRO_BUGGIFY=1 FERRO_BUGGIFY_SEED=42 cargo test failing_test
 ```
 
-The same seed always activates the same subset of sites. (Firing within an
-active site has a per-evaluation random component, so reproducing a specific
-failure may still take a few attempts — but the search space is dramatically
-smaller than rolling fresh dice.)
+Given a fixed seed and a fixed sequence of `buggify!()` calls at each site,
+both the activation decisions and the per-evaluation firing decisions are
+reproducible bit-for-bit. Re-run the failing test under the same seed and
+you get the same fault pattern, every time. The firing-stage randomness
+comes from a per-site call counter mixed into the seed hash, not from a
+wall-clock source — so the only thing that can break reproducibility is
+non-determinism in your own code (parallel test execution, real I/O timing,
+`HashMap` iteration order on certain types, etc.).
 
 ## Custom probabilities
 

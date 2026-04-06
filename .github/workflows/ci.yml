@@ -24,6 +24,10 @@ jobs:
         run: cargo test
         env:
           FERRO_BUGGIFY: "1"
+      - name: Verify release-build gating from a downstream consumer (debug)
+        run: cargo run --example release_consumer
+      - name: Verify release-build gating from a downstream consumer (release)
+        run: cargo run --release --example release_consumer
 
   fmt:
     name: Rustfmt

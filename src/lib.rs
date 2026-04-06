@@ -49,10 +49,16 @@
 //!
 //! # Seed control
 //!
-//! Set `FERRO_BUGGIFY_SEED` for reproducible activation patterns:
+//! Set `FERRO_BUGGIFY_SEED` to lock both stages of the random decisions:
 //! ```bash
 //! FERRO_BUGGIFY=1 FERRO_BUGGIFY_SEED=42 cargo test
 //! ```
+//!
+//! Given a fixed seed and a fixed sequence of `buggify!()` calls at each
+//! site, both the activation decisions *and* the per-evaluation firing
+//! decisions are reproducible bit-for-bit. Re-running with the same seed
+//! reproduces the same fault pattern, which is what makes "replay this
+//! failing CI run locally" work.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -66,6 +72,17 @@ struct BuggifyState {
     seed: u64,
     /// Per-site activation decisions. Key: (file, line). Value: activated?
     site_activation: HashMap<(&'static str, u32), bool>,
+    /// Per-site evaluation counter. Drives the firing-stage hash so that
+    /// successive calls to the same site produce a deterministic sequence
+    /// for a given seed.
+    site_eval_count: HashMap<(&'static str, u32), u64>,
+}
+
+impl BuggifyState {
+    fn clear_runs(&mut self) {
+        self.site_activation.clear();
+        self.site_eval_count.clear();
+    }
 }
 
 static STATE: OnceLock<Mutex<BuggifyState>> = OnceLock::new();
@@ -86,6 +103,7 @@ fn global_state() -> &'static Mutex<BuggifyState> {
             enabled,
             seed,
             site_activation: HashMap::new(),
+            site_eval_count: HashMap::new(),
         })
     })
 }
@@ -147,16 +165,17 @@ pub fn disable() {
     buggify_state().enabled = false;
 }
 
-/// Set the seed programmatically.
+/// Set the seed programmatically. Clears all per-site activation and
+/// evaluation-count state so the next run starts fresh from the new seed.
 pub fn set_seed(seed: u64) {
     let mut state = buggify_state();
     state.seed = seed;
-    state.site_activation.clear(); // re-roll activations with new seed
+    state.clear_runs();
 }
 
-/// Reset all state (useful between test runs with different seeds).
+/// Reset all per-site state. Useful between test runs that share a seed.
 pub fn reset() {
-    buggify_state().site_activation.clear();
+    buggify_state().clear_runs();
 }
 
 /// Check whether buggify is currently enabled.
@@ -172,6 +191,18 @@ pub fn is_enabled() -> bool {
 #[doc(hidden)]
 pub fn evaluate(file: &'static str, line: u32, activation_prob: f64, firing_prob: f64) -> bool {
     let mut state = buggify_state();
+    evaluate_with_state(&mut state, file, line, activation_prob, firing_prob)
+}
+
+/// Evaluation logic with explicit state. Lets tests drive the state machine
+/// under a held lock so they don't race other parallel tests.
+fn evaluate_with_state(
+    state: &mut BuggifyState,
+    file: &'static str,
+    line: u32,
+    activation_prob: f64,
+    firing_prob: f64,
+) -> bool {
     if !state.enabled {
         return false;
     }
@@ -188,13 +219,14 @@ pub fn evaluate(file: &'static str, line: u32, activation_prob: f64, firing_prob
         return false;
     }
 
-    // Stage 2: Firing — different each evaluation. Use a counter to vary.
-    // We use the current time as a cheap, non-deterministic counter for firing.
-    // (Activation is deterministic per seed; firing adds per-evaluation randomness.)
-    let eval_counter = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| nanos_to_u64(d.as_nanos()));
-    site_random(seed, file, line, eval_counter) < firing_prob
+    // Stage 2: Firing — increment a per-site call counter and mix it into the
+    // hash. Same seed + same call order at this site → same firing decisions,
+    // every run. Counter starts at 1 (so it's distinct from the activation
+    // hash, which uses 0).
+    let eval_counter = state.site_eval_count.entry((file, line)).or_insert(0);
+    *eval_counter += 1;
+    let counter_value = *eval_counter;
+    site_random(seed, file, line, counter_value) < firing_prob
 }
 
 /// Probabilistic fault injection macro.
@@ -422,5 +454,177 @@ mod tests {
         set_seed(42);
         let a2 = site_random(42, "det_test.rs", 10, 0) < 0.25;
         assert_eq!(a1, a2, "same seed should produce same activation");
+    }
+
+    // -----------------------------------------------------------------------
+    // Firing-determinism tests
+    //
+    // These tests verify the property that lets `FERRO_BUGGIFY_SEED` actually
+    // reproduce a failing run: given a fixed seed, the firing decisions at a
+    // given site form a deterministic sequence.
+    //
+    // Each test holds the global state mutex for its entire duration and
+    // drives `evaluate_with_state` directly. That way parallel tests cannot
+    // mutate state mid-run. Each test uses a unique (file, line) pair so its
+    // per-site cache entries don't collide with other tests.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn firing_is_deterministic_per_seed() {
+        let mut state = global_state().lock().unwrap();
+        let file = "det_firing_1";
+        let line = 1u32;
+
+        state.enabled = true;
+        state.seed = 7;
+        state.clear_runs();
+        let run1: Vec<bool> = (0..500)
+            .map(|_| evaluate_with_state(&mut state, file, line, 1.0, 0.5))
+            .collect();
+
+        state.seed = 7;
+        state.clear_runs();
+        let run2: Vec<bool> = (0..500)
+            .map(|_| evaluate_with_state(&mut state, file, line, 1.0, 0.5))
+            .collect();
+
+        assert_eq!(
+            run1, run2,
+            "same seed must produce a bit-for-bit identical firing pattern"
+        );
+
+        // Sanity: with activation=1.0 firing=0.5, ~250 of 500 calls should
+        // fire. A wildly off result would indicate the PRNG is degenerate.
+        let fires = run1.iter().filter(|&&b| b).count();
+        assert!(
+            (200..=300).contains(&fires),
+            "expected ~250 fires out of 500 at firing=0.5, got {fires}"
+        );
+    }
+
+    #[test]
+    fn different_seeds_produce_different_firing_patterns() {
+        let mut state = global_state().lock().unwrap();
+        let file = "det_firing_2";
+        let line = 2u32;
+
+        state.enabled = true;
+        state.seed = 1;
+        state.clear_runs();
+        let pattern_a: Vec<bool> = (0..500)
+            .map(|_| evaluate_with_state(&mut state, file, line, 1.0, 0.5))
+            .collect();
+
+        state.seed = 2;
+        state.clear_runs();
+        let pattern_b: Vec<bool> = (0..500)
+            .map(|_| evaluate_with_state(&mut state, file, line, 1.0, 0.5))
+            .collect();
+
+        let differences = pattern_a
+            .iter()
+            .zip(pattern_b.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        // Two independent fair coins over 500 trials: expected ~250 differences.
+        // Be lenient — require only 100 to allow for unlucky seed pairs.
+        assert!(
+            differences >= 100,
+            "different seeds should produce visibly different firing patterns; \
+             only {differences} of 500 positions differed"
+        );
+    }
+
+    #[test]
+    fn eval_counter_increments_per_call() {
+        let mut state = global_state().lock().unwrap();
+        let file = "det_firing_3";
+        let line = 3u32;
+
+        state.enabled = true;
+        state.seed = 100;
+        state.clear_runs();
+
+        for expected in 1..=10u64 {
+            let _ = evaluate_with_state(&mut state, file, line, 1.0, 0.5);
+            assert_eq!(
+                state.site_eval_count.get(&(file, line)),
+                Some(&expected),
+                "eval counter should increment by 1 per call"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_runs_resets_eval_counter() {
+        let mut state = global_state().lock().unwrap();
+        let file = "det_firing_4";
+        let line = 4u32;
+
+        state.enabled = true;
+        state.seed = 200;
+        state.clear_runs();
+
+        for _ in 0..7 {
+            let _ = evaluate_with_state(&mut state, file, line, 1.0, 0.5);
+        }
+        assert_eq!(state.site_eval_count.get(&(file, line)), Some(&7));
+
+        state.clear_runs();
+        assert!(
+            state.site_eval_count.is_empty(),
+            "clear_runs must drop all eval counters"
+        );
+        assert!(
+            state.site_activation.is_empty(),
+            "clear_runs must drop all activation cache entries"
+        );
+
+        // After clear_runs, the next call should start the counter at 1 again.
+        let _ = evaluate_with_state(&mut state, file, line, 1.0, 0.5);
+        assert_eq!(state.site_eval_count.get(&(file, line)), Some(&1));
+    }
+
+    #[test]
+    fn firing_pattern_is_independent_per_site() {
+        // Two sites called interleaved should each maintain their own counter.
+        let mut state = global_state().lock().unwrap();
+        let file_a = "det_firing_5a";
+        let file_b = "det_firing_5b";
+        let line = 5u32;
+
+        state.enabled = true;
+        state.seed = 555;
+        state.clear_runs();
+
+        // Interleave 10 calls each to site A and site B.
+        for _ in 0..10 {
+            let _ = evaluate_with_state(&mut state, file_a, line, 1.0, 0.5);
+            let _ = evaluate_with_state(&mut state, file_b, line, 1.0, 0.5);
+        }
+        assert_eq!(state.site_eval_count.get(&(file_a, line)), Some(&10));
+        assert_eq!(state.site_eval_count.get(&(file_b, line)), Some(&10));
+
+        // Now run site A in isolation and verify it produces the same pattern
+        // as it would if site B had never been called. Counter values are
+        // per-site, so the interleaving above must not have affected A.
+        state.seed = 555;
+        state.clear_runs();
+        let isolated_a: Vec<bool> = (0..10)
+            .map(|_| evaluate_with_state(&mut state, file_a, line, 1.0, 0.5))
+            .collect();
+
+        state.seed = 555;
+        state.clear_runs();
+        let mut interleaved_a = Vec::with_capacity(10);
+        for _ in 0..10 {
+            interleaved_a.push(evaluate_with_state(&mut state, file_a, line, 1.0, 0.5));
+            let _ = evaluate_with_state(&mut state, file_b, line, 1.0, 0.5);
+        }
+
+        assert_eq!(
+            isolated_a, interleaved_a,
+            "site A's firing pattern must not depend on calls to other sites"
+        );
     }
 }
